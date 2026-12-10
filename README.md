@@ -44,6 +44,7 @@ bash /tmp/setup.sh --help
 - **caddy** — Caddy web server
 - **docker** — Docker Engine, Docker Compose plugin
 - **vnstat** — vnstat (bandwidth monitoring) + cron-based Telegram alert
+- **gui** — remote GUI: Openbox + xrdp (localhost-only) + Chrome, optional Claude Desktop (opt-in only, see below)
 
 **User phase**
 - **zsh** — oh-my-zsh, zsh-autosuggestions, zsh-syntax-highlighting
@@ -64,10 +65,24 @@ bash /tmp/setup.sh --help
 
 Modules that configure the system rather than install software (`timezone`, `swap`, `user`, `ssh-harden`, `unattended-upgrades`) aren't listed here — see `setup.sh --help` for the full module list including those.
 
+## Remote GUI (optional)
+
+The `gui` module installs Openbox, xrdp and Google Chrome, so you can use Chrome on the server from your laptop. It is **opt-in only**: `bash setup.sh all` does not run it. Run it explicitly:
+
+```
+bash /tmp/setup.sh gui
+WITH_CLAUDE_DESKTOP=1 bash /tmp/setup.sh gui   # also install Claude Desktop (Linux beta)
+```
+
+- amd64 only (Chrome has no ARM build); on other architectures it warns and skips.
+- xrdp logs in with the Linux password, not the SSH key. The `user` module creates the account with `--disabled-password`, so set one first: `sudo passwd yan`.
+- xrdp listens on **127.0.0.1:3389 only** — port 3389 is never open to the internet. Connect through an SSH tunnel: `ssh -N -L 13389:127.0.0.1:3389 yan@<vps-ip>`, then point your RDP client (e.g. Remmina) at `localhost:13389`, session type **Xorg**, and log in with the Linux password.
+- In Openbox, **right-click the desktop** for the menu (terminal, exit). Chrome opens maximized on login, and disconnecting keeps the session running.
+
 ## How it works
 
 Runs as root over SSH. Two phases:
-- **Root phase**: packages, caddy, docker, unattended-upgrades, timezone, swap, user creation, ssh-harden, vnstat
+- **Root phase**: packages, caddy, docker, unattended-upgrades, timezone, swap, user creation, ssh-harden, vnstat, gui (opt-in only — not included in `all`)
 - **User phase**: hands off to the created user for zsh, dotfiles, node, syncthing, cli-tools, tui-tools, aichat, claude-code, opencode, codex, telebash, agent-memory, refs, ccusage, project-status
 
 All modules are idempotent — safe to re-run.

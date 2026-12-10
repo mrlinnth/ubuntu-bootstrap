@@ -2,7 +2,7 @@
 
 ## Repo structure
 
-- `setup.sh` — single-file modular bootstrap (1326 lines, 28 modules)
+- `setup.sh` — single-file modular bootstrap (1475 lines, 29 modules)
 - `README.md` — usage docs
 
 No tests, no CI, no build step. All changes go into `setup.sh`.
@@ -10,7 +10,7 @@ No tests, no CI, no build step. All changes go into `setup.sh`.
 ## Architecture
 
 Two-phase dispatch via `main()`:
-- **Root phase** (9 modules): runs as root inline
+- **Root phase** (10 modules): runs as root inline
 - **User phase** (19 modules): hands off via `sudo -u yan` with a staged copy of the script in `/tmp`
 
 Module catalog is ordered — execution order matches catalog order regardless of selection order.
@@ -29,6 +29,7 @@ Module catalog is ordered — execution order matches catalog order regardless o
 - **`mod_agent_memory`** prefers SSH (`git@github.com`), falls back to `DOTFILES_TOKEN` HTTPS, else warns and returns 0 instead of aborting.
 - **`mod_refs`** and **`mod_project_status`** soft-skip (return 0) when the dotfiles output (`~/refs/sync.sh`, `~/.local/bin/sync-project-status`) is missing.
 - **`mod_ccusage`** sets `XDG_RUNTIME_DIR` like `mod_syncthing`, uses `sudo npm` only if `/usr/local/lib/node_modules` is not writable, and enables the ai-usage timers only if their unit files exist (dotfiles).
+- **`mod_gui`** (root, opt-in only) installs Openbox + xrdp (localhost-only `port=tcp://.:3389` in `/etc/xrdp/xrdp.ini`) + Chrome, with Claude Desktop only if `WITH_CLAUDE_DESKTOP=1`. It is **excluded from `all`** — both `all` paths filter it out (`main()` for the literal argument, `interactive_select()` for the checklist `all`), not in `all_module_names()` (which `interactive_select()` indexes for checklist numbering, so explicit number selection still runs `gui`). It soft-skips with a warning on non-amd64 (no Chrome ARM build) and if `yan` doesn't exist yet, warns (but doesn't block) if `yan` has no usable Linux password (`passwd -S` field 2 is `L`/`NP` — the common case, since `mod_user` uses `--disabled-password`), and has **no swap step** (that would duplicate `mod_swap`'s 2G swap — deliberate).
 
 ## Conventions
 

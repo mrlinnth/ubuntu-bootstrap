@@ -51,6 +51,10 @@ SWAP_FILE="/swapfile"
 # wrong interface on a given VPS provider, e.g.:
 #   VNSTAT_INTERFACE="ens5" bash setup.sh vnstat
 VNSTAT_INTERFACE="${VNSTAT_INTERFACE:-}"
+# Set to 1 to also install Claude Desktop as part of the opt-in 'gui'
+# module, e.g.: WITH_CLAUDE_DESKTOP=1 bash setup.sh gui
+# Any other value (including unset/empty) skips it.
+WITH_CLAUDE_DESKTOP="${WITH_CLAUDE_DESKTOP:-}"
 
 # =============================================================================
 # MODULE CATALOG
@@ -72,6 +76,7 @@ MODULE_CATALOG=(
     "user|root|Create ${USERNAME} user, sudo/docker groups, install SSH key"
     "ssh-harden|root|Disable root login and password auth over SSH"
     "vnstat|root|Install vnstat and set up a bandwidth alert via telebash every 4h (auto-detects the network interface, prompts for a server label)"
+    "gui|root|Install remote GUI (Openbox + xrdp localhost-only + Chrome, optional Claude Desktop) — opt-in only, not run by 'all'"
     "zsh|user|Install oh-my-zsh and plugins"
     "dotfiles|user|Apply dotfiles via chezmoi (will prompt for GitHub PAT if DOTFILES_TOKEN isn't set)"
     "node|user|Install Node.js via n"
@@ -233,7 +238,15 @@ interactive_select() {
     reply="${reply//,/ }"
     local -a selected=()
     if [[ "$reply" == "all" ]]; then
-        selected=("${names[@]}")
+        # gui is opt-in only (see main()): the checklist 'all' excludes
+        # it too, but selecting its number explicitly still runs it.
+        # names[] keeps gui so checklist numbering above stays correct.
+        local n
+        for n in "${names[@]}"; do
+            if [[ "$n" != "gui" ]]; then
+                selected+=("$n")
+            fi
+        done
     else
         local token
         for token in $reply; do
@@ -500,6 +513,127 @@ EOF
         (crontab -u "${USERNAME}" -l 2>/dev/null || true; echo "${cron_line}") | crontab -u "${USERNAME}" -
         info "Cron job added: ${cron_line}"
     fi
+}
+
+mod_gui() {
+    # Remote GUI: Openbox + xrdp (localhost only) + Chrome, ported from
+    # ~/setup-gui-on-ubuntu-server/setup-gui.sh. Opt-in only — excluded
+    # from 'all' in main(); run it explicitly with: bash setup.sh gui
+    local target_home="/home/${USERNAME}"
+    # Claude desktop apt repo, from https://support.claude.com/en/articles/10065433-install-claude-desktop
+    local chrome_deb_url="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+    local claude_key_url="https://downloads.claude.ai/claude-desktop/key.asc"
+    local claude_keyring="/usr/share/keyrings/claude-desktop-archive-keyring.asc"
+    local claude_repo="https://downloads.claude.ai/claude-desktop/apt/stable"
+    local claude_key_fpr="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+
+    log "Installing remote GUI (Openbox + xrdp + Chrome)"
+
+    # Chrome has no ARM build — soft-skip rather than fail the whole run.
+    if [[ "$(dpkg --print-architecture)" != "amd64" ]]; then
+        info "Warning: remote GUI needs amd64 (Chrome has no ARM build), this machine is $(dpkg --print-architecture) — skipping"
+        return 0
+    fi
+
+    if ! id "${USERNAME}" &>/dev/null; then
+        info "${USERNAME} does not exist — run the 'user' module first, then re-run 'gui'"
+        return 0
+    fi
+
+    # xrdp logs in with the Linux password, not the SSH key. mod_user
+    # creates the user with --disabled-password, so warn (don't block).
+    local passwd_status
+    passwd_status="$(passwd -S "${USERNAME}" 2>/dev/null | awk '{print $2}')"
+    if [[ "${passwd_status}" == "L" || "${passwd_status}" == "NP" ]]; then
+        info "Warning: ${USERNAME} has no usable Linux password (passwd status: ${passwd_status})."
+        info "xrdp login needs a Linux password — set one with: sudo passwd ${USERNAME}"
+    fi
+
+    log "Installing Openbox, xrdp and fonts"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        openbox xrdp xorgxrdp dbus-x11 xterm curl \
+        fonts-dejavu-core fonts-noto-core
+
+    # Let xrdp read its TLS key (Ubuntu needs this).
+    log "Adding xrdp to the ssl-cert group"
+    usermod -aG ssl-cert xrdp
+
+    log "Binding xrdp to 127.0.0.1:3389"
+    [[ -f /etc/xrdp/xrdp.ini.orig ]] || cp /etc/xrdp/xrdp.ini /etc/xrdp/xrdp.ini.orig
+    # Change only the first port= line, which is in [Globals].
+    # "tcp://.:3389" means: listen on 127.0.0.1 only (xrdp 0.9.x syntax).
+    sed -i -E '0,/^port=/s|^port=.*|port=tcp://.:3389|' /etc/xrdp/xrdp.ini
+
+    log "Writing session files for ${USERNAME}"
+    install -o "${USERNAME}" -g "${USERNAME}" -m 755 /dev/stdin "${target_home}/.xsession" <<'EOF'
+#!/bin/sh
+exec openbox-session
+EOF
+
+    install -d -o "${USERNAME}" -g "${USERNAME}" "${target_home}/.config" "${target_home}/.config/openbox"
+    install -o "${USERNAME}" -g "${USERNAME}" -m 644 /dev/stdin "${target_home}/.config/openbox/autostart" <<'EOF'
+# Start Chrome when the Openbox session starts.
+google-chrome-stable --start-maximized &
+EOF
+
+    if ! command -v google-chrome-stable &>/dev/null; then
+        log "Installing Google Chrome"
+        local tmp_deb
+        tmp_deb="$(mktemp --suffix=.deb)"
+        curl -fsSL -o "${tmp_deb}" "${chrome_deb_url}"
+        chmod 644 "${tmp_deb}"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${tmp_deb}"
+        rm -f "${tmp_deb}"
+    else
+        info "Google Chrome already installed, skipping"
+    fi
+
+    # Claude desktop app (optional, only WITH_CLAUDE_DESKTOP=1).
+    if [[ "${WITH_CLAUDE_DESKTOP:-}" == "1" ]]; then
+        if ! dpkg -s claude-desktop &>/dev/null; then
+            log "Installing Claude desktop (beta)"
+            local tmp_key fpr
+            tmp_key="$(mktemp)"
+            curl -fsSL -o "${tmp_key}" "${claude_key_url}"
+            # Check the key fingerprint before trusting it.
+            fpr="$(gpg --show-keys --with-colons "${tmp_key}" | awk -F: '/^fpr:/ {print $10; exit}')"
+            if [[ "${fpr}" != "${claude_key_fpr}" ]]; then
+                rm -f "${tmp_key}"
+                err "Claude signing key fingerprint mismatch (got '${fpr}'). Not installing."
+                return 1
+            fi
+            install -m 644 "${tmp_key}" "${claude_keyring}"
+            rm -f "${tmp_key}"
+            echo "deb [signed-by=${claude_keyring}] ${claude_repo} stable main" \
+                > /etc/apt/sources.list.d/claude-desktop.list
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq claude-desktop
+        else
+            info "Claude desktop already installed, skipping"
+        fi
+    fi
+
+    # No swap step here: the bootstrap's own mod_swap already creates the
+    # same 2G swap, so duplicating it would be pointless (deliberate
+    # deduplication from the standalone setup-gui.sh, which had its own).
+
+    log "Restarting xrdp"
+    systemctl enable xrdp >/dev/null
+    systemctl restart xrdp
+    sleep 1
+
+    local listening
+    listening="$(ss -ltn | grep ':3389' || true)"
+    if [[ -n "${listening}" ]]; then
+        info "xrdp is listening on: ${listening}"
+    else
+        info "xrdp port 3389 not found — check: journalctl -u xrdp"
+    fi
+
+    info "Done. From your laptop, open an SSH tunnel:"
+    info "  ssh -N -L 13389:127.0.0.1:3389 ${USERNAME}@<vps-ip>"
+    info "Then connect your RDP client to localhost:13389 and log in as '${USERNAME}' with its Linux password."
 }
 
 # =============================================================================
@@ -1254,6 +1388,21 @@ main() {
     elif [[ $# -eq 1 && "$1" == "all" ]]; then
         # shellcheck disable=SC2207
         selected=($(all_module_names))
+        # gui is opt-in only: 'all' must not install a GUI on a headless
+        # server. It stays in the catalog (so --help and the interactive
+        # checklist offer it, and 'bash setup.sh gui' runs it), but the
+        # literal 'all' expansion is filtered here, in main(), rather
+        # than in all_module_names() — interactive_select() indexes
+        # names from all_module_names(), so changing that helper would
+        # break checklist numbering.
+        local -a filtered=()
+        local m_all
+        for m_all in "${selected[@]}"; do
+            if [[ "${m_all}" != "gui" ]]; then
+                filtered+=("${m_all}")
+            fi
+        done
+        selected=("${filtered[@]}")
     else
         selected=("$@")
     fi
