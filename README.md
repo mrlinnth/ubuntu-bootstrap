@@ -57,6 +57,10 @@ bash /tmp/setup.sh --help
 - **opencode** — OpenCode CLI
 - **codex** — Codex CLI
 - **telebash** — telebash CLI (Telegram messaging from the shell)
+- **agent-memory** — clone `~/agent-memory` repo for shared AI agent memory (SSH, falling back to `DOTFILES_TOKEN` HTTPS)
+- **refs** — mirror third-party docs listed in `~/refs/sources.txt` via `~/refs/sync.sh`
+- **ccusage** — ccusage CLI + enable `ai-usage` / `ai-usage-limits` user timers (if their unit files exist)
+- **project-status** — add `sync-project-status` hourly cron + Telegram digest cron jobs
 
 Modules that configure the system rather than install software (`timezone`, `swap`, `user`, `ssh-harden`, `unattended-upgrades`) aren't listed here — see `setup.sh --help` for the full module list including those.
 
@@ -64,7 +68,7 @@ Modules that configure the system rather than install software (`timezone`, `swa
 
 Runs as root over SSH. Two phases:
 - **Root phase**: packages, caddy, docker, unattended-upgrades, timezone, swap, user creation, ssh-harden, vnstat
-- **User phase**: hands off to the created user for zsh, dotfiles, node, syncthing, cli-tools, tui-tools, aichat, claude-code, opencode, codex, telebash
+- **User phase**: hands off to the created user for zsh, dotfiles, node, syncthing, cli-tools, tui-tools, aichat, claude-code, opencode, codex, telebash, agent-memory, refs, ccusage, project-status
 
 All modules are idempotent — safe to re-run.
 

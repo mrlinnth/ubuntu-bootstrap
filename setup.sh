@@ -87,6 +87,10 @@ MODULE_CATALOG=(
     "pi|user|Install Pi coding agent"
     "agy|user|Install Google Antigravity CLI"
     "telebash|user|Install telebash CLI and save Telegram bot token + favorites"
+    "agent-memory|user|Clone ~/agent-memory repo for shared AI agent memory"
+    "refs|user|Mirror third-party docs listed in ~/refs/sources.txt"
+    "ccusage|user|Install ccusage CLI and enable ai-usage/ai-usage-limits user timers"
+    "project-status|user|Add sync-project-status hourly sync and Telegram digest cron jobs"
 )
 
 # =============================================================================
@@ -1072,6 +1076,120 @@ EOF
         info "${zprofile} already sources yan-local-bin.sh, skipping"
     fi
     info "Takes effect on next login (or run: source /etc/profile.d/yan-local-bin.sh)"
+}
+
+mod_agent_memory() {
+    local home_dir="/home/${USERNAME}"
+    local repo_dir="${home_dir}/agent-memory"
+
+    log "Cloning agent-memory"
+    if [[ -d "${repo_dir}/.git" ]]; then
+        info "agent-memory already cloned, skipping"
+        return 0
+    fi
+
+    # Prefer SSH, which needs no token plumbing. git@github.com exits
+    # non-zero even on success, so judge by its greeting instead. The
+    # '|| true' matters: under 'set -o pipefail' a bare
+    # 'ssh ... | grep -qi ...' pipeline would always evaluate false.
+    local ssh_out
+    ssh_out="$(ssh -o BatchMode=yes -T git@github.com 2>&1 || true)"
+    if printf "%s\n" "${ssh_out}" | grep -qi "successfully authenticated"; then
+        git clone git@github.com:mrlinnth/agent-memory.git "${repo_dir}"
+        info "Cloned agent-memory via SSH"
+    elif [[ -n "${DOTFILES_TOKEN:-}" ]]; then
+        git clone "https://${DOTFILES_TOKEN}@github.com/mrlinnth/agent-memory.git" "${repo_dir}"
+        info "Cloned agent-memory via HTTPS"
+    else
+        # Don't abort the whole bootstrap over one optional repo — the
+        # user can clone it by hand once an SSH key is in place.
+        info "Warning: no GitHub SSH auth and no DOTFILES_TOKEN set, skipping agent-memory clone."
+        info "Clone it manually after adding an SSH key: git clone git@github.com:mrlinnth/agent-memory.git ${repo_dir}"
+        return 0
+    fi
+}
+
+mod_refs() {
+    local home_dir="/home/${USERNAME}"
+    local sync_script="${home_dir}/refs/sync.sh"
+
+    log "Syncing refs"
+    if [[ -x "${sync_script}" ]]; then
+        "${sync_script}"
+        info "refs synced"
+    else
+        info "${sync_script} is missing — run the 'dotfiles' module first, then re-run 'refs'"
+        return 0
+    fi
+}
+
+mod_ccusage() {
+    local home_dir="/home/${USERNAME}"
+    local timer
+
+    log "Installing ccusage"
+    if ! command -v ccusage &>/dev/null; then
+        if ! command -v npm &>/dev/null; then
+            err "npm not found — run the 'node' module first, then re-run 'ccusage'."
+            return 1
+        fi
+        # n installs Node under /usr/local, whose node_modules is
+        # root-owned — only skip sudo when it is actually writable.
+        if [[ -w "/usr/local/lib/node_modules" ]]; then
+            npm install -g ccusage
+        else
+            sudo npm install -g ccusage
+        fi
+        if ! command -v ccusage &>/dev/null; then
+            err "ccusage installer finished, but ccusage is missing from PATH."
+            return 1
+        fi
+        info "ccusage installed"
+    else
+        info "ccusage already installed, skipping"
+    fi
+
+    log "Enabling ai-usage timers"
+    mkdir -p "${home_dir}/ai-usage"
+    info "Usage directory ready at ${home_dir}/ai-usage"
+
+    # Same sudo-handoff constraint as mod_syncthing: no user D-Bus
+    # session, so point systemctl --user at the user manager socket.
+    export XDG_RUNTIME_DIR="/run/user/$(id -u "${USERNAME}")"
+    for timer in ai-usage.timer ai-usage-limits.timer; do
+        if [[ -f "${home_dir}/.config/systemd/user/${timer}" ]]; then
+            systemctl --user daemon-reload
+            systemctl --user enable --now "${timer}"
+            info "${timer} enabled"
+        else
+            info "No ~/.config/systemd/user/${timer} — run the 'dotfiles' module first, skipping"
+        fi
+    done
+}
+
+mod_project_status() {
+    local home_dir="/home/${USERNAME}"
+    local script="${home_dir}/.local/bin/sync-project-status"
+    local cron_line
+    local -a cron_lines=(
+        "30 * * * * ${script}"
+        "30 23,5,11 * * * ${script} --notify"
+    )
+
+    log "Adding sync-project-status cron jobs"
+    if [[ ! -x "${script}" ]]; then
+        info "Warning: ${script} is not executable — run the 'dotfiles' module first, then re-run 'project-status'"
+        return 0
+    fi
+
+    for cron_line in "${cron_lines[@]}"; do
+        if crontab -l 2>/dev/null | grep -qF "${cron_line}"; then
+            info "Cron job already present, skipping: ${cron_line}"
+        else
+            (crontab -l 2>/dev/null || true; echo "${cron_line}") | crontab -
+            info "Cron job added: ${cron_line}"
+        fi
+    done
 }
 
 # =============================================================================
