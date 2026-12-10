@@ -1,0 +1,247 @@
+#!/bin/bash
+## Send messages with Telegram form CLI.
+
+defColors(){
+
+	RC='\e[0m'
+	BOLD='\e[1m'
+	UL='\e[4m'
+	RED='\e[31m'
+	GREEN='\e[32m'
+	CYAN='\e[36m'
+
+}
+
+
+OPTION="${1}"
+INPUT="${2}"
+CHAT_ID="${3}"
+
+
+TG_API_URL='https://api.telegram.org/bot'
+FAV_FILE="${HOME}/.config/telebash/favorites.txt"
+TG_TOKEN="${TELEBASH_TOKEN:-}"
+
+
+checkEnv(){
+
+	REQUIREMENTS=( 'curl' 'jq' )
+
+	for REQUIREMENT in "${REQUIREMENTS[@]}"; do
+
+		if ! command -v "${REQUIREMENT}" > /dev/null; then
+
+			echo -e "${RED}${REQUIREMENT} not found!${BOLD}${RC}\n"
+			exit 1
+
+		fi
+
+	done
+
+	if [[ -z ${TG_TOKEN} ]]; then
+
+		echo -e "\n ${RED}Token is missing!\n ${RC}\n Export ${CYAN}TELEBASH_TOKEN${RC} with your Telegram bot token.\n"
+		exit 1
+
+	fi
+
+}
+
+
+helpMenu(){
+
+	echo -e "\n\
+  ${UL}Usage:${RC}\n\n\
+	./telebash <options> <input> <chat ID>\n\n\
+	To get a chat ID, run this script with '--update'.\n\n\
+  ${UL}Options:${RC}\n\n\
+	-d, --document	<path>		Send a document.\n\
+	-f, --favorites			Show your favorites chat ID.
+	-h, --help			Display this help.\n\
+	-t, --text	<text>		Send a text message.\n\
+	-u, --update			Get the latest infos (groups, messages...)\n"
+
+}
+
+
+showFavorites(){
+
+	if [[ ! -f ${FAV_FILE} ]]; then
+
+		echo -e "${RED}Add favorites in ${FAV_FILE}${RC}"
+		exit 1
+
+	fi
+
+
+	FAV_CHAT_ID="$( < "${FAV_FILE}" )"
+
+	if [[ ! ${FAV_CHAT_ID} ]]; then
+
+		echo -e "${RED}Add favorites in ${FAV_FILE}${RC} (format: <chat id>@<username>)"
+		exit 1
+
+	fi
+
+
+	for FAV in $( < "${FAV_FILE}" ); do
+
+		echo -e "\n${CYAN}\t ⭐ ${FAV}${RC}\n"
+
+	done
+
+}
+
+
+ENDPOINTS=( 'sendMessage' 'sendDocument' 'getUpdates' )
+
+
+sendMessage(){
+
+	ENDPOINT=${ENDPOINTS[0]}
+	PARSE_MODE="markdown" ## Valid options are "html" or "markdown"
+
+	curl\
+		--silent "${TG_API_URL}${TG_TOKEN}/${ENDPOINT}"\
+		--form chat_id="${CHAT_ID}"\
+		--form parse_mode="${PARSE_MODE}"\
+		--form text="${TEXT}"
+
+}
+
+
+checkDocument() {
+
+	[[ ! ${INPUT} ]] && { echo -e "${RED}Enter the path to a document!${RC}"; exit 1; }
+	[[ ! -e ${INPUT} ]] && { echo -e "${RED}Can't find your document!${RC}"; exit 1; }
+	DOCUMENT=${INPUT}
+
+}
+
+sendDocument() {
+
+	ENDPOINT=${ENDPOINTS[1]}
+
+	passFavID
+
+	curl\
+		--silent "${TG_API_URL}${TG_TOKEN}/${ENDPOINT}"\
+		--form document=@"${DOCUMENT}"\
+		--form chat_id="${CHAT_ID}"
+
+
+}
+
+getUpdate(){
+
+	ENDPOINT=${ENDPOINTS[2]}
+
+	curl\
+		--silent "${TG_API_URL}${TG_TOKEN}/${ENDPOINT}"
+
+}
+
+
+passFavID(){
+
+	if [[ ${CHAT_ID} ]]; then
+		return 0
+	fi
+
+	if [[ ! -f ${FAV_FILE} ]]; then
+		echo -e "${RED}Enter a chat ID or create ${FAV_FILE} with a favorite entry.${RC}"
+		exit 1
+	fi
+
+	## Chat ID list in favorites must be <chat-id>@<alias>
+	CHAT_ID=$( cut -d '@' -f 1 < "${FAV_FILE}" | head -n1)
+
+	if [[ -z "${CHAT_ID}" ]]; then
+		echo -e "${RED}Enter a chat ID! (No favorites found!)${RC}"
+		exit 1
+	fi
+
+}
+
+
+
+sendText() {
+
+	[[ ! ${INPUT} ]] && { echo -e "${RED}Enter a text!${RC}"; exit 1; }
+	TEXT=${INPUT}
+
+	passFavID && sendMessage
+
+}
+
+
+sendInput() {
+
+	if [[ ! "${OPTION}" ]]; then
+
+		helpMenu
+		exit 1
+
+	fi
+
+
+	case ${OPTION} in
+
+		-d|--document) checkDocument && sendDocument ;;
+		-f|--favorites) showFavorites ;;
+		-h| --help) helpMenu ;;
+		-t|--text)	sendText;;
+		-u|--update) getUpdate ;;
+		*) helpMenu ;;
+
+	esac
+
+}
+
+
+err(){
+	echo -e "\n${RED}Something went wrong!${RC}\n"
+	exit 1
+}
+
+send(){
+
+	OUT=$(sendInput 2>&1)
+	STATUS=$?
+	if [[ ${STATUS} -ne 0 ]]; then
+		echo -e "${OUT}"
+		return ${STATUS}
+	fi
+
+	if [[ $OPTION == '-t' || $OPTION == '-d' ]]; then
+		SENT=$(jq -r '.ok' <<< "${OUT}" 2>/dev/null)
+		if [[ -z ${OUT} || ${SENT} != "true" ]]; then
+			echo -e "${RED}Something went wrong!${RC}"
+			return 1
+		fi
+	else
+		echo "$OUT"
+	fi
+
+}
+
+checkOutput() {
+
+	if [[ $OPTION == '-t' || $OPTION == '-d' || $OPTION == '-u' ]]; then
+		send
+	else
+		send
+	fi
+
+}
+
+
+main(){
+
+	defColors
+	checkEnv
+	checkOutput
+
+}
+
+main

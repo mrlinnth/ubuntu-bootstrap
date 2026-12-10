@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VALID_PREFIXES=("feat:" "fix:" "refactor:" "chore:" "docs:")
+
+usage() {
+  echo "Usage: git-workflow-commit <message>"
+  echo "Message must start with one of: ${VALID_PREFIXES[*]}"
+  echo "An optional scope is allowed, e.g. 'feat(2.3): ...'"
+  echo "Example: git-workflow-commit 'fix: correct cart total calculation'"
+  exit 1
+}
+
+[[ $# -lt 1 ]] && usage
+
+message="$*"
+
+# --- Validate prefix (optional scope allowed: 'feat(2.3): ...') ---
+if [[ ! "$message" =~ ^(feat|fix|refactor|chore|docs)(\([^\)]+\))?:\ .+ ]]; then
+  echo "Error: Commit message must start with one of: ${VALID_PREFIXES[*]}"
+  echo "An optional scope is allowed, e.g. 'feat(2.3): ...'"
+  echo "Got: '$message'"
+  exit 1
+fi
+
+# --- Check for changes ---
+if git diff --quiet HEAD 2>/dev/null && git diff --cached --quiet HEAD 2>/dev/null && [[ -z "$(git ls-files --others --exclude-standard)" ]]; then
+  echo "[commit] Nothing to commit. Working tree clean."
+  exit 0
+fi
+
+# --- Stage and commit ---
+git add -A
+git commit -m "$message"
+
+short_hash=$(git rev-parse --short HEAD)
+echo "[commit] $short_hash $message"

@@ -1,0 +1,768 @@
+#!/usr/bin/env bash
+# repo-organizer: conservative audit, private GitHub backup,
+# and recoverable cleanup.
+
+set -uo pipefail
+IFS=$'\n\t'
+
+ROOT=${REPO_ORGANIZER_ROOT:-/home/yan/Work}
+DATA=${REPO_ORGANIZER_DATA:-$HOME/.local/share/repo-organizer}
+RECOVERY=${REPO_ORGANIZER_RECOVERY:-$HOME/Work-Recovery}
+DAYS=${REPO_ORGANIZER_DAYS:-60}
+NET_TIMEOUT=${REPO_ORGANIZER_TIMEOUT:-60}
+MODE=${1:-help}
+
+# Paths that can be rebuilt (composer install, npm install,
+# a build step). They do not block cleanup and do not count
+# as recent activity. Each entry matches at any depth, so
+# "node_modules" also covers apps/web/node_modules.
+REBUILDABLE=(
+  vendor
+  node_modules
+  dist
+  build
+  .next
+  .nuxt
+  .astro
+  .vite
+  .cache
+  public/build
+  public/hot
+  bootstrap/cache
+  storage/logs
+  storage/framework
+  .phpunit.result.cache
+)
+
+# Network checks must fail fast and never ask for input.
+# An existing GIT_SSH_COMMAND from your environment wins.
+SSH_BATCH='ssh -o BatchMode=yes -o ConnectTimeout=10'
+
+# Stop "git status" from rewriting the index during scans.
+export GIT_OPTIONAL_LOCKS=0
+
+RUN_STAMP=$(date +%Y%m%d-%H%M%S)
+
+say() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf 'WARNING: %s\n' "$*" >&2
+}
+
+git_in() {
+  git -C "$1" "${@:2}"
+}
+
+# Git command that talks to a remote: no prompts, time-limited.
+net_git() {
+  local dir=$1
+  shift
+
+  GIT_TERMINAL_PROMPT=0 \
+  GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-$SSH_BATCH} \
+    timeout --kill-after=5 "$NET_TIMEOUT" git -C "$dir" "$@"
+}
+
+csv() {
+  local s=${1-}
+  s=${s//\"/\"\"}
+  printf '"%s"' "$s"
+}
+
+fmt_time() {
+  if (( ${1:-0} > 0 )); then
+    date -d "@$1" '+%Y-%m-%d %H:%M'
+  fi
+}
+
+# True if a repo-relative path is inside a rebuildable path.
+is_rebuildable() {
+  local path=${1%/}
+  local entry
+
+  for entry in "${REBUILDABLE[@]}"; do
+    case "/$path/" in
+      */"$entry"/*) return 0 ;;
+    esac
+  done
+
+  return 1
+}
+
+usage() {
+  cat <<'HELP'
+Usage: repo-organizer audit | backup | cleanup | help
+
+Default repository root: /home/yan/Work
+
+Commands:
+  audit    Scan repositories and generate a CSV report.
+  backup   Choose a GitHub name (n skips), confirm private
+           creation (Enter = yes), and push branches and tags.
+  cleanup  Confirm each recovery move (y to move, Enter = keep).
+  help     Show this help.
+
+Optional environment overrides:
+  REPO_ORGANIZER_ROOT      Repository search root
+  REPO_ORGANIZER_DATA      Report storage directory
+  REPO_ORGANIZER_RECOVERY  Recovery folder
+  REPO_ORGANIZER_DAYS      Inactivity threshold (default: 60)
+  REPO_ORGANIZER_TIMEOUT   Seconds per remote call (default: 60)
+
+Remote checks run "git fetch", which updates .git only,
+never your working files.
+
+No commands force-push, commit, remove remotes,
+or permanently delete repositories.
+HELP
+}
+
+case "$MODE" in
+  audit|backup|cleanup|help) ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+if [[ "$MODE" == help ]]; then
+  usage
+  exit 0
+fi
+
+if [[ ! "$DAYS" =~ ^[0-9]+$ ]] || (( DAYS <= 0 )); then
+  warn 'DAYS must be a positive integer'
+  exit 2
+fi
+
+if [[ ! "$NET_TIMEOUT" =~ ^[0-9]+$ ]] || (( NET_TIMEOUT <= 0 )); then
+  warn 'TIMEOUT must be a positive integer'
+  exit 2
+fi
+
+for cmd in git find date sort head cut realpath timeout; do
+  if ! command -v "$cmd" >/dev/null; then
+    warn "Required command missing: $cmd"
+    exit 2
+  fi
+done
+
+if [[ ! -d "$ROOT" ]]; then
+  warn "Root does not exist: $ROOT"
+  exit 2
+fi
+
+ROOT=$(realpath -e -- "$ROOT")
+RECOVERY=$(realpath -m -- "$RECOVERY")
+
+case "$RECOVERY/" in
+  "$ROOT/"*)
+    warn 'Recovery must be outside scan root'
+    exit 2
+    ;;
+esac
+
+case "$ROOT/" in
+  "$RECOVERY/"*)
+    warn 'Root must be outside recovery'
+    exit 2
+    ;;
+esac
+
+if [[ "$MODE" == backup ]]; then
+  if ! command -v gh >/dev/null; then
+    warn 'GitHub CLI (gh) is not installed'
+    exit 2
+  fi
+
+  if ! gh auth status >/dev/null 2>&1; then
+    warn 'Run gh auth login first'
+    exit 2
+  fi
+fi
+
+# find arguments that skip .git and rebuildable paths
+# when looking for the newest file.
+
+PRUNE_ARGS=(-path '*/.git')
+
+for entry in "${REBUILDABLE[@]}"; do
+  PRUNE_ARGS+=(-o -path "*/$entry")
+done
+
+# Discover Git working repositories.
+# .git can be either a directory or a file.
+# Do not search inside Git internal directories.
+
+repos=()
+
+while IFS= read -r -d '' marker; do
+  dir=${marker%/.git}
+
+  [[ "$dir" != "$marker" ]] || continue
+  [[ -d "$dir" ]] || continue
+
+  top=$(git_in "$dir" rev-parse --show-toplevel 2>/dev/null || true)
+
+  [[ "$top" == "$dir" ]] || continue
+
+  repos+=("$dir")
+done < <(
+  find "$ROOT" \( -name .git -prune \) -print0 2>/dev/null
+)
+
+if (( ${#repos[@]} == 0 )); then
+  say "No Git working repositories found under $ROOT"
+  exit 0
+fi
+
+# Prepare report.
+
+report=''
+
+if [[ "$MODE" == audit ]]; then
+  mkdir -p -- "$DATA/reports" || exit 1
+
+  report="$DATA/reports/audit-$RUN_STAMP-$$.csv"
+
+  printf 'path,host,remotes,latest_commit,latest_file_change,age_days,remote_verified,cleanup_eligible,reason\n' > "$report"
+fi
+
+now=$(date +%s)
+cutoff=$(( now - DAYS * 86400 ))
+
+# Inspect a repository.
+# Results are returned in global variables.
+# This function does not modify working-tree files.
+# It runs "git fetch", which only updates .git.
+
+check_repo() {
+  local dir=$1
+  local remote url output oid ref p joined unpushed local_tags
+  local age_base=0
+  local ok_remote=0
+  local all_reachable=1
+  local branches_ok=1
+  local tags_ok=1
+  local other
+  local -a found=()
+  local -a not_args=(--not)
+
+  host=local-only
+  verified=no
+  eligible=no
+  reason=''
+  latest_commit=0
+  latest_file=0
+
+  remotes=$(git_in "$dir" remote 2>/dev/null || true)
+
+  # Identify remote provider.
+
+  if [[ -n "$remotes" ]]; then
+    host=other
+
+    while IFS= read -r remote; do
+      url=$(git_in "$dir" remote get-url "$remote" 2>/dev/null || true)
+
+      if [[ "$url" == *github.com* ]]; then
+        host=github
+      elif [[ "$url" == *gitlab* && "$host" != github ]]; then
+        host=gitlab
+      fi
+    done <<< "$remotes"
+  fi
+
+  # Latest commit across all refs.
+
+  latest_commit=$(
+    git_in "$dir" log --all -1 --format=%ct 2>/dev/null || true
+  )
+
+  [[ "$latest_commit" =~ ^[0-9]+$ ]] || latest_commit=0
+
+  # Latest local file modification.
+  # Skip .git and rebuildable paths, so "npm install" or
+  # "composer install" does not count as activity.
+
+  latest_file=$(
+    find "$dir" \( "${PRUNE_ARGS[@]}" \) -prune -o \
+      -type f -printf '%T@\n' 2>/dev/null |
+      sort -nr |
+      head -n 1 |
+      cut -d. -f1
+  )
+
+  [[ "$latest_file" =~ ^[0-9]+$ ]] || latest_file=0
+
+  age_base=$latest_commit
+
+  if (( latest_file > age_base )); then
+    age_base=$latest_file
+  fi
+
+  age_days=$(( (now - age_base) / 86400 ))
+
+  # Activity and history checks.
+
+  if (( age_base <= 0 || age_base >= cutoff )); then
+    reason+='recent-or-unknown-activity;'
+  fi
+
+  if (( latest_commit == 0 )); then
+    reason+='no-commits;'
+  fi
+
+  if [[ -z "$remotes" ]]; then
+    reason+='no-remote;'
+  fi
+
+  if [[ ! -d "$dir/.git" ]]; then
+    reason+='linked-worktree-or-unusual-gitdir;'
+  fi
+
+  if [[ $(git_in "$dir" rev-parse --is-shallow-repository 2>/dev/null) != false ]]; then
+    reason+='shallow-repository;'
+  fi
+
+  # Uncommitted and untracked files.
+
+  if [[ -n $(git_in "$dir" status --porcelain=v1 --untracked-files=all 2>/dev/null) ]]; then
+    reason+='dirty-or-untracked;'
+  fi
+
+  # Ignored files may contain local-only data (.env, uploads).
+  # Rebuildable paths are skipped. --directory reports a fully
+  # ignored folder as one entry instead of every file inside.
+
+  while IFS= read -r -d '' p; do
+    is_rebuildable "$p" && continue
+
+    # A collapsed folder (e.g. "apps/" holding only
+    # node_modules) is fine if every file inside it is
+    # rebuildable.
+    if [[ "$p" == */ && -z $(
+      find "$dir/$p" \( "${PRUNE_ARGS[@]}" \) -prune -o \
+        -type f -print -quit 2>/dev/null
+    ) ]]; then
+      continue
+    fi
+
+    found+=("${p%/}")
+
+    if (( ${#found[@]} >= 3 )); then
+      break
+    fi
+  done < <(
+    git_in "$dir" ls-files -z --others --ignored \
+      --exclude-standard --directory 2>/dev/null
+  )
+
+  if (( ${#found[@]} > 0 )); then
+    joined=$(IFS=,; printf '%s' "${found[*]}")
+    reason+="ignored-files:$joined;"
+  fi
+
+  # Git stashes.
+
+  if [[ -n $(git_in "$dir" stash list 2>/dev/null) ]]; then
+    reason+='stash;'
+  fi
+
+  # Detached HEAD.
+
+  if [[ -z $(git_in "$dir" symbolic-ref -q HEAD 2>/dev/null) ]]; then
+    reason+='detached-head;'
+  fi
+
+  # Submodules.
+
+  if [[ -f "$dir/.gitmodules" ]]; then
+    reason+='submodules;'
+  fi
+
+  # Git LFS requires separate object verification.
+
+  if git_in "$dir" lfs version >/dev/null 2>&1; then
+    if [[ -n $(git_in "$dir" lfs ls-files 2>/dev/null | head -n 1) ]]; then
+      reason+='lfs;'
+    fi
+  elif git_in "$dir" grep -q 'filter=lfs' -- \
+      .gitattributes ':(glob)**/.gitattributes' 2>/dev/null; then
+    reason+='possible-lfs;'
+  fi
+
+  # Nested repositories require manual review.
+
+  for other in "${repos[@]}"; do
+    [[ "$other" == "$dir" ]] && continue
+
+    case "$other/" in
+      "$dir/"*)
+        reason+='nested-repository;'
+        break
+        ;;
+    esac
+
+    case "$dir/" in
+      "$other/"*)
+        reason+='inside-another-repository;'
+        break
+        ;;
+    esac
+  done
+
+  # Verify that local work exists on a remote.
+
+  if [[ -n "$remotes" ]]; then
+
+    # Fetch so remote-tracking branches match the server now.
+    # --prune drops branches deleted on the server.
+    # --no-tags leaves local tags untouched.
+
+    while IFS= read -r remote; do
+      not_args+=("--remotes=$remote")
+
+      if net_git "$dir" fetch --quiet --prune --no-tags \
+          --recurse-submodules=no "$remote" >/dev/null 2>&1; then
+        ok_remote=1
+      else
+        all_reachable=0
+        reason+="remote-unreachable:$remote;"
+      fi
+    done <<< "$remotes"
+
+    if (( ! ok_remote )); then
+      reason+='no-accessible-remote;'
+    fi
+
+    # Branches: every local commit must be contained in some
+    # remote branch. Being behind the remote is fine. So is a
+    # branch that was merged and then deleted on the server.
+
+    if [[ -z $(git_in "$dir" for-each-ref --count=1 --format='%(refname)' refs/heads 2>/dev/null) ]]; then
+      branches_ok=0
+      reason+='no-local-branches;'
+    elif ! unpushed=$(
+        git_in "$dir" rev-list --max-count=1 --branches "${not_args[@]}" 2>/dev/null
+      ) || [[ -n "$unpushed" ]]; then
+      branches_ok=0
+      reason+='unpushed-commits;'
+    fi
+
+    # Tags: each local tag must exist on a remote with the
+    # same name and hash. Skipped when there are no tags.
+
+    local_tags=$(
+      git_in "$dir" for-each-ref \
+        --format='%(objectname) %(refname)' refs/tags 2>/dev/null
+    )
+
+    if [[ -n "$local_tags" ]]; then
+      declare -A remote_tags=()
+
+      while IFS= read -r remote; do
+        if ! output=$(net_git "$dir" ls-remote --refs --tags "$remote" 2>/dev/null); then
+          all_reachable=0
+
+          if [[ "$reason" != *"remote-unreachable:$remote;"* ]]; then
+            reason+="remote-unreachable:$remote;"
+          fi
+
+          continue
+        fi
+
+        while IFS=$'\t' read -r oid ref; do
+          if [[ -n "${ref:-}" ]]; then
+            remote_tags["$ref $oid"]=1
+          fi
+        done <<< "$output"
+      done <<< "$remotes"
+
+      while IFS=' ' read -r oid ref; do
+        [[ -n "${ref:-}" ]] || continue
+
+        if [[ -z "${remote_tags["$ref $oid"]-}" ]]; then
+          tags_ok=0
+          break
+        fi
+      done <<< "$local_tags"
+
+      if (( ! tags_ok )); then
+        reason+='unpushed-tags;'
+      fi
+    fi
+
+    if (( ok_remote && all_reachable && branches_ok && tags_ok )); then
+      verified=yes
+    fi
+  fi
+
+  if [[ "$verified" == yes && -z "$reason" ]]; then
+    eligible=yes
+  fi
+}
+
+# Confirmation before changes.
+# $1 = question, $2 = default answer (y or n) used on Enter.
+
+ask() {
+  local prompt=$1
+  local default=${2:-n}
+  local hint='[y/N]'
+  local reply
+
+  if [[ "$default" == y ]]; then
+    hint='[Y/n]'
+  fi
+
+  if [[ ! -t 0 ]]; then
+    warn 'Interactive terminal required for changes'
+    return 1
+  fi
+
+  printf '%s %s ' "$prompt" "$hint"
+
+  IFS= read -r reply || return 1
+
+  reply=${reply,,}
+  reply=${reply:-$default}
+
+  [[ "$reply" == y || "$reply" == yes ]]
+}
+
+# Back up local-only repositories to private GitHub repos.
+
+run_backup() {
+  local dir=$1
+  local name custom_name candidate
+
+  # Only local-only repositories.
+  [[ -z "$remotes" ]] || return 0
+
+  if [[ ! -d "$dir/.git" ]]; then
+    warn "Skipping unusual/worktree repository: $dir"
+    return 0
+  fi
+
+  if (( latest_commit == 0 )); then
+    warn "No commits, skipping: $dir"
+    return 0
+  fi
+
+  if [[ -z $(git_in "$dir" symbolic-ref -q HEAD 2>/dev/null) ]]; then
+    warn "Detached HEAD; manual review needed: $dir"
+    return 0
+  fi
+
+  if [[ $(git_in "$dir" rev-parse --is-shallow-repository 2>/dev/null) != false ]]; then
+    warn "Shallow repository; manual review needed: $dir"
+    return 0
+  fi
+
+  if [[ -f "$dir/.gitmodules" ]]; then
+    warn "Submodules require manual review: $dir"
+    return 0
+  fi
+
+  if [[ ! -t 0 ]]; then
+    warn "Interactive terminal required for backup: $dir"
+    return 0
+  fi
+
+  # Default GitHub repository name is local folder name.
+
+  name=${dir##*/}
+
+  say ""
+  say "Local repository: $dir"
+
+  # Ask until the name is valid and free, or the user skips.
+  # Enter accepts the default. n or no skips (any case).
+
+  while true; do
+    printf 'GitHub repository name [%s] (n to skip): ' "$name"
+
+    if ! IFS= read -r custom_name; then
+      say ""
+      warn "Input cancelled; skipping: $dir"
+      return 0
+    fi
+
+    case "${custom_name,,}" in
+      n|no)
+        say "Skipping: $dir"
+        return 0
+        ;;
+    esac
+
+    candidate=${custom_name:-$name}
+
+    if [[ ! "$candidate" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+      warn "Invalid name: $candidate (use letters, numbers, . _ -)"
+      continue
+    fi
+
+    # Never overwrite an existing remote repository.
+
+    if gh repo view "$candidate" >/dev/null 2>&1; then
+      warn "GitHub repository already exists: $candidate"
+      continue
+    fi
+
+    name=$candidate
+    break
+  done
+
+  if ! ask "Create PRIVATE GitHub repo '$name' and push committed branches/tags?" y; then
+    say "Skipping: $dir"
+    return 0
+  fi
+
+  # Create private GitHub repository.
+  # Do not push automatically during creation.
+
+  if ! gh repo create "$name" \
+      --private \
+      --source "$dir" \
+      --remote origin; then
+
+    warn "Creation failed: $dir"
+    return 0
+  fi
+
+  # Push all local branches.
+
+  if ! git_in "$dir" push origin --all; then
+    warn "Branch push failed: $dir"
+    warn "Remote may contain partial history. Keep local repository."
+    return 0
+  fi
+
+  # Push all tags.
+
+  if ! git_in "$dir" push origin --tags; then
+    warn "Tag push failed: $dir"
+    warn "Remote may contain partial history. Keep local repository."
+    return 0
+  fi
+
+  # Verify pushed references.
+
+  check_repo "$dir"
+
+  if [[ "$verified" == yes ]]; then
+    say "Verified committed refs: $dir"
+  else
+    warn "Could not verify remote refs: $dir ($reason)"
+  fi
+
+  say "Note: uncommitted files, ignored files and stashes"
+  say "are not included in a normal Git push."
+}
+
+# Move eligible repositories to a recovery folder.
+
+run_cleanup() {
+  local dir=$1
+  local relative destination parent target suffix=1
+
+  [[ "$eligible" == yes ]] || return 0
+
+  relative=${dir#"$ROOT"/}
+
+  say ""
+  say "Eligible for cleanup: $relative"
+  say "Last activity: $age_days days ago"
+  say "Remote backup: verified"
+
+  if ! ask 'Move this entire folder to recovery?' n; then
+    say "Keeping: $dir"
+    return 0
+  fi
+
+  destination="$RECOVERY/$RUN_STAMP/$relative"
+  target=$destination
+
+  # Avoid recovery destination collisions.
+
+  while [[ -e "$target" ]]; do
+    target="$destination-$suffix"
+    ((suffix+=1))
+  done
+
+  parent=${target%/*}
+
+  if ! mkdir -p -- "$parent"; then
+    warn "Cannot create recovery folder: $parent"
+    return 0
+  fi
+
+  # Move only. Never permanently delete.
+
+  if mv -- "$dir" "$target"; then
+    printf '%s\t%s\n' "$dir" "$target" \
+      >> "$RECOVERY/moves.tsv"
+
+    say "Moved: $dir"
+    say "Recovery: $target"
+  else
+    warn "Move failed: $dir"
+  fi
+}
+
+# Main execution.
+
+printf 'Scanning %s: %s repositories found\n' \
+  "$ROOT" "${#repos[@]}"
+
+for repo in "${repos[@]}"; do
+  check_repo "$repo"
+
+  printf '\n%s\n' "$repo"
+  printf '  host=%s\n' "$host"
+  printf '  age=%sd\n' "$age_days"
+  printf '  verified=%s\n' "$verified"
+  printf '  eligible=%s\n' "$eligible"
+  printf '  reasons=%s\n' "${reason:-none}"
+
+  case "$MODE" in
+    audit)
+      {
+        csv "$repo"
+        printf ','
+        csv "$host"
+        printf ','
+        csv "${remotes//$'\n'/;}"
+        printf ','
+        csv "$(fmt_time "$latest_commit")"
+        printf ','
+        csv "$(fmt_time "$latest_file")"
+        printf ','
+        csv "$age_days"
+        printf ','
+        csv "$verified"
+        printf ','
+        csv "$eligible"
+        printf ','
+        csv "$reason"
+        printf '\n'
+      } >> "$report"
+      ;;
+
+    backup)
+      run_backup "$repo"
+      ;;
+
+    cleanup)
+      run_cleanup "$repo"
+      ;;
+  esac
+done
+
+if [[ -n "$report" ]]; then
+  say ""
+  say "CSV report: $report"
+fi

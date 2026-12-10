@@ -1,0 +1,76 @@
+#!/bin/sh
+# codex-pane: run `codex exec` on a plan file in a new tmux pane.
+# Blocks until Codex finishes, then prints the exit status and report path.
+#
+# Usage: codex-pane <plan-file>
+# Report: ai/reports/<plan-name>.md (Codex's final message)
+
+set -eu
+
+# --- Pane mode: runs inside the new tmux pane -------------------------------
+if [ "${1:-}" = "--run" ]; then
+    printf '[codex-pane] plan: %s\n\n' "$CP_PLAN"
+    if codex exec --sandbox workspace-write -o "$CP_REPORT" "$CP_PROMPT"; then
+        status=0
+    else
+        status=$?
+    fi
+    echo "$status" > "$CP_EXIT"
+    printf '\n[codex-pane] finished (exit %s). Press Enter to close this pane.\n' "$status"
+    read -r _ || true
+    exit 0
+fi
+
+# --- Launcher mode: called by Claude Code -----------------------------------
+die() { echo "codex-pane: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || die "usage: codex-pane <plan-file>"
+[ -n "${TMUX:-}" ] || die "must run inside tmux"
+command -v codex >/dev/null 2>&1 || die "codex not found on PATH"
+
+plan=$1
+[ -f "$plan" ] || die "plan file not found: $plan"
+
+root=$(pwd)
+name=$(basename "$plan" .md)
+mkdir -p ai/reports
+report="ai/reports/$name.md"
+rm -f "$report"
+
+# Absolute path to this script, so the pane can call it back.
+case $0 in
+    /*) self=$0 ;;
+    *)  self=$(command -v "$0" 2>/dev/null || echo "$root/$0") ;;
+esac
+
+exitf=$(mktemp)
+trap 'rm -f "$exitf"' EXIT
+
+prompt="Read and implement the plan in $plan. Stay within its scope. Run the project's relevant tests if it has them. In your final message, list the files you changed, the tests you ran with results, and anything you did not finish or are unsure about."
+
+# -d keeps focus on Claude's pane; -h splits side by side.
+pane=$(tmux split-window -h -d -P -F '#{pane_id}' -c "$root" \
+    -e "CP_PLAN=$plan" \
+    -e "CP_REPORT=$report" \
+    -e "CP_EXIT=$exitf" \
+    -e "CP_PROMPT=$prompt" \
+    "sh '$self' --run")
+
+echo "codex-pane: Codex started in pane $pane"
+
+# Wait until Codex writes its exit status, or the pane is closed early.
+while [ ! -s "$exitf" ]; do
+    if ! tmux list-panes -a -F '#{pane_id}' | grep -qx "$pane"; then
+        die "pane $pane was closed before Codex finished"
+    fi
+    sleep 3
+done
+
+status=$(cat "$exitf")
+echo "codex-pane: finished with exit $status"
+if [ -f "$report" ]; then
+    echo "codex-pane: report at $report"
+else
+    echo "codex-pane: no report written"
+fi
+exit "$status"

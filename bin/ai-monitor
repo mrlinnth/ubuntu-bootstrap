@@ -1,0 +1,568 @@
+#!/usr/bin/env node
+
+'use strict';
+
+const VERSION = '0.1.0';
+
+const http = require('http');
+const path = require('path');
+
+const projectRoot = path.resolve(process.argv[2] || process.cwd());
+
+const PORT_MIN = 4242;
+const PORT_MAX = 4250;
+
+function respond(req, res, status, contentType, body) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'Content-Length': buf.length,
+    'Connection': 'close',
+  });
+  res.end(buf);
+  logRequest(req, status, buf.length);
+}
+
+function logRequest(req, status, byteLen) {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  process.stdout.write('[' + hh + ':' + mm + ':' + ss + '] ' + status + ' ' + req.method + ' ' + req.url + ' (' + byteLen + ' bytes)\n');
+}
+
+function handleRequest(req, res) {
+  const url = req.url.split('?')[0];
+  if (req.method === 'GET' && url === '/') {
+    const html = serveHtml();
+    respond(req, res, 200, 'text/html; charset=utf-8', html);
+  } else if (req.method === 'GET' && url === '/api/data') {
+    const data = getApiData();
+    respond(req, res, 200, 'application/json', JSON.stringify(data));
+  } else {
+    respond(req, res, 404, 'text/plain', 'Not Found');
+  }
+}
+
+function tryListen(server, port, callback) {
+  server.once('error', function (err) {
+    if (err.code === 'EADDRINUSE' && port < PORT_MAX) {
+      tryListen(server, port + 1, callback);
+    } else if (err.code === 'EADDRINUSE') {
+      process.stderr.write('Error: ports ' + PORT_MIN + '–' + PORT_MAX + ' are all in use.\n');
+      process.exit(1);
+    } else {
+      throw err;
+    }
+  });
+  server.listen(port, '127.0.0.1', function () {
+    callback(port);
+  });
+}
+
+function parsePlanFile(filepath) {
+  const fs = require('fs');
+  let content;
+  try { content = fs.readFileSync(filepath, 'utf8'); } catch (e) { return []; }
+  const tasks = [];
+  const lines = content.split('\n');
+  let current = null;
+  let section = null;
+
+  function saveTask() {
+    if (current) {
+      current.verification = current.verification.trim();
+      tasks.push(current);
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const taskMatch = line.match(/^##\s+Task\s+\[?([\d.]+)\]?:\s*(.+)/);
+    if (taskMatch) {
+      saveTask();
+      const heading = taskMatch[2];
+      const done = /\[DONE\]\s*$/.test(heading);
+      const title = heading.replace(/\s*\[DONE\]\s*$/, '').trim();
+      current = { id: taskMatch[1], title: title, done: done, subtasks: [], keyFiles: [], verification: '' };
+      section = null;
+      continue;
+    }
+    if (!current) continue;
+    if (/^###\s+Subtasks/i.test(line)) { section = 'subtasks'; continue; }
+    if (/^###\s+Key\s+Files/i.test(line)) { section = 'keyfiles'; continue; }
+    if (/^###\s+Verification/i.test(line)) { section = 'verification'; continue; }
+    if (/^#{1,3}\s/.test(line) || /^---+\s*$/.test(line)) { section = null; continue; }
+    if (section === 'subtasks') {
+      const cb = line.match(/^-\s+\[([ xX])\]\s+(.+)/);
+      if (cb) current.subtasks.push({ checked: cb[1].toLowerCase() === 'x', text: cb[2].trim() });
+    } else if (section === 'keyfiles') {
+      const kf = line.match(/^-\s+`?([^`]+)`?\s*$/);
+      if (kf) current.keyFiles.push(kf[1].trim());
+    } else if (section === 'verification') {
+      current.verification += line + '\n';
+    }
+  }
+  saveTask();
+  return tasks;
+}
+
+function parsePlans() {
+  const fs = require('fs');
+  const plansDir = path.join(projectRoot, 'ai', 'plans');
+  let entries;
+  try { entries = fs.readdirSync(plansDir); } catch (e) { return []; }
+  const features = [];
+  for (let i = 0; i < entries.length; i++) {
+    const slug = entries[i];
+    const featureDir = path.join(plansDir, slug);
+    let stat;
+    try { stat = fs.statSync(featureDir); } catch (e) { continue; }
+    if (!stat.isDirectory()) continue;
+    const hasRequirements = fs.existsSync(path.join(featureDir, 'requirements.md'));
+    let planFiles;
+    try { planFiles = fs.readdirSync(featureDir); } catch (e) { planFiles = []; }
+    planFiles = planFiles.filter(function(f) { return /^\d+.*\.md$/.test(f) && f !== 'requirements.md'; }).sort();
+    let allTasks = [];
+    for (let j = 0; j < planFiles.length; j++) {
+      const fileTasks = parsePlanFile(path.join(featureDir, planFiles[j]));
+      allTasks = allTasks.concat(fileTasks);
+    }
+    const doneCount = allTasks.filter(function(t) { return t.done; }).length;
+    const totalCount = allTasks.length;
+    let requirementsContent = null;
+    const reqPath = path.join(featureDir, 'requirements.md');
+    if (hasRequirements) {
+      try { requirementsContent = fs.readFileSync(reqPath, 'utf8'); } catch (e) {}
+    }
+    features.push({ slug: slug, doneCount: doneCount, totalCount: totalCount, hasRequirements: hasRequirements, requirementsContent: requirementsContent, tasks: allTasks });
+  }
+  return features;
+}
+
+function parseProgress() {
+  const fs = require('fs');
+  const progressPath = path.join(projectRoot, 'ai', 'PROGRESS.md');
+  let content;
+  try { content = fs.readFileSync(progressPath, 'utf8'); } catch (e) { return null; }
+  const result = {};
+  const patterns = {
+    feature: /^\*?\*?Current Feature\*?\*?:?\s*\*?\*?(.+?)\*?\*?\s*$/im,
+    task: /^\*?\*?Task\*?\*?:?\s*\*?\*?(.+?)\*?\*?\s*$/im,
+    status: /^\*?\*?Status\*?\*?:?\s*\*?\*?(.+?)\*?\*?\s*$/im,
+    blockers: /^\*?\*?Blockers\*?\*?:?\s*\*?\*?(.+?)\*?\*?\s*$/im,
+    upNext: /^\*?\*?Up Next\*?\*?:?\s*\*?\*?(.+?)\*?\*?\s*$/im,
+  };
+  let found = false;
+  for (const key in patterns) {
+    const m = content.match(patterns[key]);
+    if (m) { result[key] = m[1].trim(); found = true; }
+  }
+  return found ? result : null;
+}
+
+function slugify(name) {
+  return name.toLowerCase().replace(/\s+/g, '-');
+}
+
+function applyStatus(features, progressData) {
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    if (f.doneCount === 0) {
+      f.status = 'planned';
+    } else if (f.doneCount === f.totalCount) {
+      f.status = 'implemented';
+    } else {
+      f.status = 'working';
+    }
+  }
+  if (progressData && progressData.feature) {
+    const currentSlug = slugify(progressData.feature);
+    for (let i = 0; i < features.length; i++) {
+      if (features[i].slug === currentSlug && features[i].status === 'planned') {
+        features[i].status = 'working';
+      }
+    }
+  }
+  features.sort(function(a, b) { return a.slug.localeCompare(b.slug); });
+}
+
+function getGitBranch(cwd) {
+  try {
+    const { execSync } = require('child_process');
+    return execSync('git rev-parse --abbrev-ref HEAD', { cwd: cwd, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+  } catch (e) {
+    return 'Not a git repo';
+  }
+}
+
+function getApiData() {
+  const fs = require('fs');
+  return {
+    projectName: path.basename(projectRoot),
+    projectPath: projectRoot,
+    gitBranch: getGitBranch(projectRoot),
+    hasPrototype: fs.existsSync(path.join(projectRoot, 'ai', 'prototype')),
+    hasConstraints: fs.existsSync(path.join(projectRoot, 'ai', 'CONSTRAINTS.md')),
+    hasPRD: fs.existsSync(path.join(projectRoot, 'ai', 'PRD.md')),
+    features: (function() {
+      const feats = parsePlans();
+      const prog = parseProgress();
+      applyStatus(feats, prog);
+      return feats;
+    })(),
+    progress: parseProgress(),
+  };
+}
+
+function serveHtml() {
+  var css = [
+    '*{box-sizing:border-box;margin:0;padding:0}',
+    'body{background:#0f1117;color:#e2e4ed;font-family:system-ui,-apple-system,sans-serif;font-size:14px;min-height:100vh}',
+    '#header{position:sticky;top:0;z-index:100;background:#1a1d27;border-bottom:1px solid #2a2d3a;padding:10px 16px;display:flex;align-items:center;gap:12px;min-width:0}',
+    '#header-appname{font-weight:600;font-size:14px;color:#e2e4ed;white-space:nowrap;flex-shrink:0}',
+    '#header-branch{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#a78bfa;background:#1e1b2e;border:1px solid #2a2d3a;border-radius:4px;padding:2px 7px;white-space:nowrap;flex-shrink:0}',
+    '#header-path{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}',
+    '#header-refresh{margin-left:auto;flex-shrink:0;background:none;border:1px solid #2a2d3a;color:#6b7280;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px}',
+    '#header-refresh:hover{color:#e2e4ed;border-color:#6366f1}',
+    '#nav{background:#1a1d27;border-bottom:1px solid #2a2d3a;padding:0 16px;display:flex;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}',
+    '.nav-tab{display:inline-block;padding:10px 14px;font-size:13px;color:#6b7280;cursor:pointer;border-bottom:2px solid transparent;user-select:none}',
+    '.nav-tab:hover{color:#e2e4ed}',
+    '.nav-tab.active{color:#e2e4ed;border-bottom-color:#6366f1}',
+    '.page{display:none;padding:16px}',
+    '.page.active{display:block}',
+    '.board{display:flex;gap:16px;align-items:flex-start}',
+    '.board-col{flex:1;min-width:0;background:#1a1d27;border:1px solid #2a2d3a;border-radius:6px;overflow:hidden}',
+    '.board-col-header{padding:10px 14px;font-size:12px;font-weight:600;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid #2a2d3a}',
+    '.board-col-body{padding:8px}',
+    '.board-empty{padding:20px 14px;font-size:13px;color:#374151;text-align:center}',
+    '.feature-card{background:#0f1117;border:1px solid #2a2d3a;border-radius:5px;padding:10px 12px;margin-bottom:8px;cursor:pointer}',
+    '.feature-card:hover{border-color:#6366f1}',
+    '.feature-card:last-child{margin-bottom:0}',
+    '.feature-card-name{font-size:13px;color:#e2e4ed;margin-bottom:6px}',
+    '.feature-card-meta{font-size:12px;color:#6b7280;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;margin-bottom:6px}',
+    '.progress-track{height:4px;background:#374151;border-radius:2px;overflow:hidden}',
+    '.progress-fill{height:4px;background:#22c55e;border-radius:2px}',
+    '.detail-back{display:inline-block;margin-bottom:14px;font-size:13px;color:#6b7280;cursor:pointer;background:none;border:none;padding:0}',
+    '.detail-back:hover{color:#e2e4ed}',
+    '.detail-heading{font-size:18px;font-weight:600;color:#e2e4ed;margin-bottom:10px}',
+    '.detail-progress{margin-bottom:16px}',
+    '.detail-progress-meta{font-size:12px;color:#6b7280;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;margin-bottom:5px}',
+    '.detail-section{background:#1a1d27;border:1px solid #2a2d3a;border-radius:6px;margin-bottom:12px;overflow:hidden}',
+    '.detail-section-header{padding:10px 14px;font-size:13px;font-weight:600;color:#e2e4ed;cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none}',
+    '.detail-section-header:hover{background:#1e2130}',
+    '.detail-section-body{padding:14px;border-top:1px solid #2a2d3a}',
+    '.detail-section-body.hidden{display:none}',
+    '.task-card{background:#1a1d27;border:1px solid #2a2d3a;border-radius:5px;margin-bottom:8px;overflow:hidden}',
+    '.task-card:last-child{margin-bottom:0}',
+    '.task-card-header{padding:10px 14px;cursor:pointer;display:flex;align-items:center;gap:10px;user-select:none}',
+    '.task-card-header:hover{background:#1e2130}',
+    '.task-id{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#a78bfa;flex-shrink:0}',
+    '.task-title{font-size:13px;color:#e2e4ed;flex:1}',
+    '.task-badge{font-size:11px;padding:2px 7px;border-radius:3px;flex-shrink:0}',
+    '.task-badge.done{background:#14532d;color:#22c55e}',
+    '.task-badge.pending{background:#374151;color:#6b7280}',
+    '.task-body{padding:12px 14px;border-top:1px solid #2a2d3a}',
+    '.task-body.hidden{display:none}',
+    '.task-sub-section{margin-bottom:10px}',
+    '.task-sub-label{font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px}',
+    '.subtask-item{font-size:13px;color:#e2e4ed;margin-bottom:3px;display:flex;gap:6px}',
+    '.subtask-cb{color:#22c55e;flex-shrink:0}',
+    '.subtask-cb.unchecked{color:#374151}',
+    '.keyfile-item{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#a78bfa;margin-bottom:3px}',
+    '.verif-block{background:#0f1117;border:1px solid #2a2d3a;border-radius:4px;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#e2e4ed;white-space:pre-wrap;word-break:break-word}',
+    '.md-content h3,.md-content h4,.md-content h5{color:#e2e4ed;margin:10px 0 5px}',
+    '.md-content p{margin-bottom:8px;line-height:1.5}',
+    '.md-content ul{padding-left:18px;margin-bottom:8px}',
+    '.md-content li{margin-bottom:3px;font-size:13px}',
+    '.md-content code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#a78bfa;font-size:12px}',
+    '.md-content pre{background:#0f1117;border:1px solid #2a2d3a;border-radius:4px;padding:10px;overflow-x:auto;margin-bottom:8px}',
+    '.md-content pre code{color:#e2e4ed}',
+  ].join('');
+
+  var html = '<!DOCTYPE html>' +
+    '<html lang="en">' +
+    '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ai-monitor</title>' +
+    '<style>' + css + '</style>' +
+    '</head>' +
+    '<body>' +
+    '<div id="header">' +
+      '<span id="header-appname">ai-monitor</span>' +
+      '<span id="header-branch"></span>' +
+      '<span id="header-path"></span>' +
+      '<button id="header-refresh" onclick="fetchData()">Refresh</button>' +
+    '</div>' +
+    '<div id="nav"></div>' +
+    '<div id="page-plans" class="page"></div>' +
+    '<div id="page-prototype" class="page"></div>' +
+    '<div id="page-constraints" class="page"></div>' +
+    '<div id="page-prd" class="page"></div>' +
+    '<div id="page-feature" class="page"></div>' +
+    '<script>' +
+    'var _data = null;' +
+    'var currentPage = "plans";' +
+    'var cameFromApp = false;' +
+    'var selectedFeature = null;' +
+    'function fetchData() {' +
+      'fetch("/api/data")' +
+        '.then(function(r){ return r.json(); })' +
+        '.then(function(d){' +
+          '_data = d;' +
+          'renderHeader(d);' +
+          'renderNav(d);' +
+          'renderBoard(d);' +
+          'if (currentPage === "feature" && selectedFeature) renderFeatureDetail(selectedFeature, d);' +
+        '})' +
+        '.catch(function(e){ console.error("fetchData failed", e); });' +
+    '}' +
+    'function renderHeader(d) {' +
+      'document.getElementById("header-branch").textContent = d.gitBranch || "";' +
+      'document.getElementById("header-path").textContent = d.projectPath || "";' +
+    '}' +
+    'function humanize(slug) {' +
+      'return slug.replace(/-/g, " ").replace(/\\b\\w/g, function(c){ return c.toUpperCase(); });' +
+    '}' +
+    'function buildCard(f) {' +
+      'var pct = f.totalCount > 0 ? Math.round(f.doneCount / f.totalCount * 100) : 0;' +
+      'var card = document.createElement("div");' +
+      'card.className = "feature-card";' +
+      'card.innerHTML = "<div class=\\"feature-card-name\\">" + humanize(f.slug) + "</div>"' +
+        '+ "<div class=\\"feature-card-meta\\">" + f.doneCount + " / " + f.totalCount + " tasks</div>"' +
+        '+ "<div class=\\"progress-track\\"><div class=\\"progress-fill\\" style=\\"width:" + pct + "%\\"></div></div>";' +
+      'card.onclick = (function(slug){ return function(){ showFeature(slug); }; })(f.slug);' +
+      'return card;' +
+    '}' +
+    'function buildColumn(label, features) {' +
+      'var col = document.createElement("div");' +
+      'col.className = "board-col";' +
+      'col.innerHTML = "<div class=\\"board-col-header\\">" + label + "</div>";' +
+      'var body = document.createElement("div");' +
+      'body.className = "board-col-body";' +
+      'if (features.length === 0) {' +
+        'body.innerHTML = "<div class=\\"board-empty\\">No features</div>";' +
+      '} else {' +
+        'for (var i = 0; i < features.length; i++) body.appendChild(buildCard(features[i]));' +
+      '}' +
+      'col.appendChild(body);' +
+      'return col;' +
+    '}' +
+    'function renderBoard(d) {' +
+      'var planned = [], working = [], implemented = [];' +
+      'var feats = d.features || [];' +
+      'for (var i = 0; i < feats.length; i++) {' +
+        'if (feats[i].status === "planned") planned.push(feats[i]);' +
+        'else if (feats[i].status === "working") working.push(feats[i]);' +
+        'else implemented.push(feats[i]);' +
+      '}' +
+      'var page = document.getElementById("page-plans");' +
+      'page.innerHTML = "";' +
+      'var board = document.createElement("div");' +
+      'board.className = "board";' +
+      'board.appendChild(buildColumn("Planned", planned));' +
+      'board.appendChild(buildColumn("Working", working));' +
+      'board.appendChild(buildColumn("Implemented", implemented));' +
+      'page.appendChild(board);' +
+    '}' +
+    'function renderNav(d) {' +
+      'var tabs = [{ id: "plans", label: "Plans", always: true },' +
+        '{ id: "prototype", label: "Prototype", flag: d.hasPrototype },' +
+        '{ id: "constraints", label: "Constraints", flag: d.hasConstraints },' +
+        '{ id: "prd", label: "PRD", flag: d.hasPRD }];' +
+      'var nav = document.getElementById("nav");' +
+      'nav.innerHTML = "";' +
+      'for (var i = 0; i < tabs.length; i++) {' +
+        'var t = tabs[i];' +
+        'if (!t.always && !t.flag) continue;' +
+        '(function(pageId) {' +
+          'var el = document.createElement("span");' +
+          'el.className = "nav-tab" + (isActive(pageId) ? " active" : "");' +
+          'el.id = "nav-" + pageId;' +
+          'el.textContent = tabs.filter(function(x){ return x.id === pageId; })[0].label;' +
+          'el.onclick = function(){ showPage(pageId); };' +
+          'nav.appendChild(el);' +
+        '})(t.id);' +
+      '}' +
+    '}' +
+    'function isActive(pageId) {' +
+      'if (pageId === "plans") return currentPage === "plans" || currentPage === "feature";' +
+      'return currentPage === pageId;' +
+    '}' +
+    'function showPage(name) {' +
+      'currentPage = name;' +
+      'if (name !== "feature") cameFromApp = false;' +
+      'var pages = document.querySelectorAll(".page");' +
+      'for (var i = 0; i < pages.length; i++) pages[i].classList.remove("active");' +
+      'var target = document.getElementById("page-" + name);' +
+      'if (target) target.classList.add("active");' +
+      'var navTabs = document.querySelectorAll(".nav-tab");' +
+      'for (var j = 0; j < navTabs.length; j++) {' +
+        'var tabId = navTabs[j].id.replace("nav-", "");' +
+        'if (isActive(tabId)) navTabs[j].classList.add("active");' +
+        'else navTabs[j].classList.remove("active");' +
+      '}' +
+    '}' +
+    /* Task 2.2: inline markdown renderer */
+    'function renderMarkdown(text) {' +
+      'if (!text) return "";' +
+      'function esc(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }' +
+      'var lines = text.split("\\n");' +
+      'var out = "";' +
+      'var i = 0;' +
+      'var inList = false;' +
+      'while (i < lines.length) {' +
+        'var line = lines[i];' +
+        'if (/^```/.test(line)) {' +
+          'if (inList) { out += "</ul>"; inList = false; }' +
+          'var code = "";' +
+          'i++;' +
+          'while (i < lines.length && !/^```/.test(lines[i])) { code += esc(lines[i]) + "\\n"; i++; }' +
+          'out += "<pre><code>" + code + "</code></pre>";' +
+          'i++; continue;' +
+        '}' +
+        'var hm = line.match(/^(#{1,3})\\s+(.*)/);' +
+        'if (hm) {' +
+          'if (inList) { out += "</ul>"; inList = false; }' +
+          'var lvl = {1:3,2:4,3:5}[hm[1].length] || 5;' +
+          'out += "<h" + lvl + ">" + inlineFormat(esc(hm[2])) + "</h" + lvl + ">"; i++; continue;' +
+        '}' +
+        'var cbm = line.match(/^-\\s+\\[([ xX])\\]\\s+(.*)/);' +
+        'if (cbm) {' +
+          'if (!inList) { out += "<ul>"; inList = true; }' +
+          'var checked = cbm[1].toLowerCase() === "x";' +
+          'var mark = checked ? "&#9745;" : "&#9744;";' +
+          'out += "<li>" + mark + " " + inlineFormat(esc(cbm[2])) + "</li>"; i++; continue;' +
+        '}' +
+        'if (/^-\\s+/.test(line)) {' +
+          'if (!inList) { out += "<ul>"; inList = true; }' +
+          'out += "<li>" + inlineFormat(esc(line.replace(/^-\\s+/,""))) + "</li>"; i++; continue;' +
+        '}' +
+        'if (inList) { out += "</ul>"; inList = false; }' +
+        'if (line.trim() === "") { i++; continue; }' +
+        'out += "<p>" + inlineFormat(esc(line)) + "</p>"; i++;' +
+      '}' +
+      'if (inList) out += "</ul>";' +
+      'return out;' +
+    '}' +
+    'function inlineFormat(s) {' +
+      's = s.replace(/`([^`]+)`/g, "<code>$1</code>");' +
+      's = s.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");' +
+      'return s;' +
+    '}' +
+    /* Task 2.3: task accordion */
+    'function buildTaskCard(t) {' +
+      'var card = document.createElement("div");' +
+      'card.className = "task-card";' +
+      'var header = document.createElement("div");' +
+      'header.className = "task-card-header";' +
+      'header.innerHTML = "<span class=\\"task-id\\">" + t.id + "</span>"' +
+        '+ "<span class=\\"task-title\\">" + escHtml(t.title) + "</span>"' +
+        '+ "<span class=\\"task-badge " + (t.done ? "done" : "pending") + "\\">" + (t.done ? "done" : "pending") + "</span>";' +
+      'var body = document.createElement("div");' +
+      'body.className = "task-body" + (t.done ? " hidden" : "");' +
+      'var bodyHtml = "";' +
+      'if (t.subtasks && t.subtasks.length) {' +
+        'bodyHtml += "<div class=\\"task-sub-section\\"><div class=\\"task-sub-label\\">Subtasks</div>";' +
+        'for (var i = 0; i < t.subtasks.length; i++) {' +
+          'var cb = t.subtasks[i];' +
+          'bodyHtml += "<div class=\\"subtask-item\\"><span class=\\"subtask-cb " + (cb.checked ? "" : "unchecked") + "\\">" + (cb.checked ? "&#9745;" : "&#9744;") + "</span><span>" + escHtml(cb.text) + "</span></div>";' +
+        '}' +
+        'bodyHtml += "</div>";' +
+      '}' +
+      'if (t.keyFiles && t.keyFiles.length) {' +
+        'bodyHtml += "<div class=\\"task-sub-section\\"><div class=\\"task-sub-label\\">Key Files</div>";' +
+        'for (var j = 0; j < t.keyFiles.length; j++) bodyHtml += "<div class=\\"keyfile-item\\">`" + escHtml(t.keyFiles[j]) + "`</div>";' +
+        'bodyHtml += "</div>";' +
+      '}' +
+      'if (t.verification) {' +
+        'bodyHtml += "<div class=\\"task-sub-section\\"><div class=\\"task-sub-label\\">Verification</div><div class=\\"verif-block\\">" + escHtml(t.verification) + "</div></div>";' +
+      '}' +
+      'body.innerHTML = bodyHtml;' +
+      'header.onclick = function() { body.classList.toggle("hidden"); };' +
+      'card.appendChild(header);' +
+      'card.appendChild(body);' +
+      'return card;' +
+    '}' +
+    'function escHtml(s) {' +
+      'return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");' +
+    '}' +
+    /* Task 2.4: back button + renderFeatureDetail */
+    'function renderFeatureDetail(slug, data) {' +
+      'var feat = null;' +
+      'for (var i = 0; i < (data.features || []).length; i++) { if (data.features[i].slug === slug) { feat = data.features[i]; break; } }' +
+      'if (!feat) return;' +
+      'var page = document.getElementById("page-feature");' +
+      'page.innerHTML = "";' +
+      'var pct = feat.totalCount > 0 ? Math.round(feat.doneCount / feat.totalCount * 100) : 0;' +
+      'var backBtn = document.createElement("button");' +
+      'backBtn.className = "detail-back";' +
+      'backBtn.textContent = "← Plans";' +
+      'backBtn.onclick = function() {' +
+        'if (cameFromApp) { cameFromApp = false; showPage("plans"); }' +
+        'else { window.location = "/"; }' +
+      '};' +
+      'page.appendChild(backBtn);' +
+      'var heading = document.createElement("div");' +
+      'heading.className = "detail-heading";' +
+      'heading.textContent = humanize(slug);' +
+      'page.appendChild(heading);' +
+      'var progDiv = document.createElement("div");' +
+      'progDiv.className = "detail-progress";' +
+      'progDiv.innerHTML = "<div class=\\"detail-progress-meta\\">" + feat.doneCount + " / " + feat.totalCount + " tasks</div>"' +
+        '+ "<div class=\\"progress-track\\"><div class=\\"progress-fill\\" style=\\"width:" + pct + "%\\"></div></div>";' +
+      'page.appendChild(progDiv);' +
+      'if (feat.requirementsContent) {' +
+        'var reqSection = document.createElement("div");' +
+        'reqSection.className = "detail-section";' +
+        'var reqHeader = document.createElement("div");' +
+        'reqHeader.className = "detail-section-header";' +
+        'reqHeader.innerHTML = "<span>Requirements</span><span>&#9660;</span>";' +
+        'var reqBody = document.createElement("div");' +
+        'reqBody.className = "detail-section-body hidden md-content";' +
+        'reqBody.innerHTML = renderMarkdown(feat.requirementsContent);' +
+        'reqHeader.onclick = function() {' +
+          'reqBody.classList.toggle("hidden");' +
+          'reqHeader.querySelector("span:last-child").textContent = reqBody.classList.contains("hidden") ? "▼" : "▲";' +
+        '};' +
+        'reqSection.appendChild(reqHeader);' +
+        'reqSection.appendChild(reqBody);' +
+        'page.appendChild(reqSection);' +
+      '}' +
+      'var tasks = feat.tasks || [];' +
+      'for (var k = 0; k < tasks.length; k++) page.appendChild(buildTaskCard(tasks[k]));' +
+    '}' +
+    'function showFeature(slug) {' +
+      'selectedFeature = slug; cameFromApp = true;' +
+      'if (_data) renderFeatureDetail(slug, _data);' +
+      'showPage("feature");' +
+    '}' +
+    'window.onload = function(){ fetchData(); showPage("plans"); };' +
+    '</script>' +
+    '</body>' +
+    '</html>';
+
+  return html;
+}
+
+function openBrowser(url) {
+  const { execFile } = require('child_process');
+  const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  execFile(cmd, [url], function () {});
+}
+
+const server = http.createServer(handleRequest);
+
+process.on('SIGINT', function () {
+  server.close(function () {
+    process.exit(0);
+  });
+});
+
+tryListen(server, PORT_MIN, function (port) {
+  const projectName = path.basename(projectRoot);
+  const dashboardUrl = 'http://localhost:' + port;
+  process.stdout.write('ai-monitor v' + VERSION + '\n');
+  process.stdout.write('Project: ' + projectName + ' (' + projectRoot + ')\n');
+  process.stdout.write('Dashboard: ' + dashboardUrl + '\n');
+  process.stdout.write('Press Ctrl+C to stop.\n');
+  openBrowser(dashboardUrl);
+});

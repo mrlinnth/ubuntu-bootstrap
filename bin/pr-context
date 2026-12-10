@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# pr-context: print pre-digested input for writing a PR description.
+#
+# Usage: pr-context [base-branch]
+#
+# Base defaults to develop, then main, then master (same order as
+# git-workflow-end). Prints the commits, the diff stat, and the diff without
+# lock files and build output, capped at PR_CONTEXT_MAX_LINES (default 1500).
+
+set -uo pipefail
+
+max=${PR_CONTEXT_MAX_LINES:-1500}
+base=${1:-}
+if [ -z "$base" ]; then
+    for b in develop main master; do
+        if git show-ref --verify --quiet "refs/heads/$b"; then base=$b; break; fi
+    done
+fi
+[ -n "$base" ] || { echo "pr-context: no base branch found; pass one" >&2; exit 1; }
+
+branch=$(git branch --show-current)
+[ "$branch" != "$base" ] || { echo "pr-context: already on '$base'; switch to the task branch" >&2; exit 1; }
+
+exclude=(
+    ':(exclude)package-lock.json' ':(exclude)composer.lock'
+    ':(exclude)pnpm-lock.yaml' ':(exclude)yarn.lock'
+    ':(exclude)public/build/**' ':(exclude)**/*.min.js' ':(exclude)**/*.min.css'
+)
+
+echo "== Branch: $branch (base: $base)"
+echo
+echo "== Commits"
+git log --no-merges --format='%h %s' "$base..HEAD"
+echo
+echo "== Files"
+git diff --stat "$base...HEAD"
+echo
+echo "== Diff (lock files and build output left out)"
+diff=$(git diff "$base...HEAD" -- . "${exclude[@]}")
+lines=$(wc -l <<<"$diff")
+head -n "$max" <<<"$diff"
+if [ "$lines" -gt "$max" ]; then
+    echo
+    echo "[diff truncated: showed $max of $lines lines]"
+fi

@@ -1,0 +1,159 @@
+#!/bin/sh
+# build-pane: run a builder (Codex or Sonnet) on a plan file in a new tmux pane.
+# Blocks until the builder finishes, then prints the exit status and report path.
+#
+# Usage:  build-pane <codex|sonnet> <plan-file> [phase]
+# Report: ai/reports/<plan-name>[-phase-N].md
+#
+# codex:  `codex exec` runs and exits; its final message becomes the report.
+# sonnet: an interactive `claude --agent sonnet-builder` session you can watch
+#         and steer. It is done when it writes the report file. The session
+#         stays open in the pane afterwards; type /exit to close it.
+#
+# Verify (codex only, opt-in): if the project has an executable ai/verify,
+# Codex is told not to run container commands, mark [DONE], or commit, and to
+# end its report with a STATUS line. If STATUS is done, ai/verify runs in the
+# pane, outside the Codex sandbox, and its output is appended to the report.
+# Exit 90: STATUS was not done (verify skipped). Exit 91: ai/verify failed.
+
+set -eu
+
+# --- Pane mode: runs inside the new tmux pane -------------------------------
+if [ "${1:-}" = "--run" ]; then
+    printf '[build-pane] %s: %s\n\n' "$CP_BUILDER" "$CP_PLAN"
+    if [ "$CP_BUILDER" = codex ]; then
+        if codex exec --sandbox workspace-write -o "$CP_REPORT" "$CP_PROMPT"; then
+            status=0
+        else
+            status=$?
+        fi
+        if [ "$status" -eq 0 ] && [ "${CP_VERIFY:-0}" = 1 ]; then
+            line=$(grep -E '^[[:space:]]*STATUS:' "$CP_REPORT" 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)
+            if [ "$line" != "STATUS:done" ]; then
+                status=90
+                printf '\n## Verify\n\nSkipped: the builder did not report STATUS: done (got "%s").\n' \
+                    "${line:-none}" >> "$CP_REPORT"
+                printf '\n[build-pane] STATUS is not done (%s); skipping ai/verify.\n' "${line:-none}"
+            else
+                printf '\n[build-pane] running ai/verify outside the Codex sandbox\n\n'
+                vlog=$(mktemp)
+                vexit=$(mktemp)
+                { if ./ai/verify; then rc=0; else rc=$?; fi; echo "$rc" > "$vexit"; } 2>&1 | tee "$vlog"
+                v=$(cat "$vexit")
+                if [ "$v" = 0 ]; then vres="passed"; else vres="FAILED (exit $v)"; status=91; fi
+                {
+                    printf '\n## Verify\n\nai/verify %s. Output:\n\n```\n' "$vres"
+                    cat "$vlog"
+                    printf '```\n'
+                } >> "$CP_REPORT"
+                rm -f "$vlog" "$vexit"
+                printf '\n[build-pane] ai/verify %s\n' "$vres"
+            fi
+        fi
+    else
+        if claude --agent sonnet-builder "$CP_PROMPT"; then
+            status=0
+        else
+            status=$?
+        fi
+    fi
+    echo "$status" > "$CP_EXIT"
+    printf '\n[build-pane] finished (exit %s). Press Enter to close this pane.\n' "$status"
+    read -r _ || true
+    exit 0
+fi
+
+# --- Launcher mode: called by Claude Code -----------------------------------
+die() { echo "build-pane: $*" >&2; exit 1; }
+
+[ $# -ge 2 ] && [ $# -le 3 ] || die "usage: build-pane <codex|sonnet> <plan-file> [phase]"
+builder=$1
+plan=$2
+phase=${3:-}
+
+case $builder in
+    codex)  command -v codex  >/dev/null 2>&1 || die "codex not found on PATH" ;;
+    sonnet) command -v claude >/dev/null 2>&1 || die "claude not found on PATH" ;;
+    *)      die "builder must be codex or sonnet, got: $builder" ;;
+esac
+[ -n "${TMUX:-}" ] || die "must run inside tmux"
+[ -f "$plan" ] || die "plan file not found: $plan"
+
+root=$(pwd)
+name=$(basename "$plan" .md)
+[ -n "$phase" ] && name="$name-phase-$phase"
+mkdir -p ai/reports
+report="ai/reports/$name.md"
+rm -f "$report"
+
+# Absolute path to this script, so the pane can call it back.
+case $0 in
+    /*) self=$0 ;;
+    *)  self=$(command -v "$0" 2>/dev/null || echo "$root/$0") ;;
+esac
+
+exitf=$(mktemp)
+trap 'rm -f "$exitf"' EXIT
+
+if [ -n "$phase" ]; then
+    scope="Implement only Phase $phase of the plan in $plan. Earlier phases are done. Do not start later phases."
+else
+    scope="Read and implement the plan in $plan. Stay within its scope."
+fi
+summary="list the files you changed, the tests you ran with results, and anything you did not finish or are unsure about"
+
+verify=0
+if [ "$builder" = codex ] && [ -e ai/verify ]; then
+    [ -x ai/verify ] || die "ai/verify exists but is not executable (chmod +x ai/verify)"
+    verify=1
+fi
+
+if [ "$builder" = codex ] && [ "$verify" = 1 ]; then
+    prompt="$scope Do not run Docker, Sail, or other container commands: your sandbox blocks them, and this script runs ./ai/verify after you finish. You may run checks that need no containers. Do not mark tasks [DONE], do not edit ai/PROGRESS.md, and do not commit: the reviewer does that after verification passes. In your final message, $summary. The last line of your final message must be exactly one of: STATUS: done (every item in scope is implemented), STATUS: partial, or STATUS: blocked."
+elif [ "$builder" = codex ]; then
+    prompt="$scope Run the project's relevant tests if it has them. In your final message, $summary."
+else
+    prompt="$scope Run the project's relevant tests if it has them. As your very last action, write your report to $report: $summary. Then stop."
+fi
+
+# -d keeps focus on Claude's pane; -h splits side by side.
+pane=$(tmux split-window -h -d -P -F '#{pane_id}' -c "$root" \
+    -e "CP_BUILDER=$builder" \
+    -e "CP_PLAN=$plan" \
+    -e "CP_REPORT=$report" \
+    -e "CP_EXIT=$exitf" \
+    -e "CP_VERIFY=$verify" \
+    -e "CP_PROMPT=$prompt" \
+    "sh '$self' --run")
+
+echo "build-pane: $builder started in pane $pane"
+
+# Wait until: Sonnet writes its report, the builder exits, or the pane closes.
+while :; do
+    if [ "$builder" = sonnet ] && [ -s "$report" ]; then
+        status=0
+        echo "build-pane: sonnet wrote its report; its session stays open in pane $pane (type /exit there to close)"
+        break
+    fi
+    if [ -s "$exitf" ]; then
+        status=$(cat "$exitf")
+        break
+    fi
+    if ! tmux list-panes -a -F '#{pane_id}' | grep -qx "$pane"; then
+        die "pane $pane was closed before $builder finished"
+    fi
+    sleep 3
+done
+
+echo "build-pane: finished with exit $status"
+case $status in
+    90) echo "build-pane: builder did not report STATUS: done; ai/verify was skipped" ;;
+    91) echo "build-pane: ai/verify failed; see the Verify section of the report" ;;
+esac
+[ "$verify" = 1 ] && [ "$status" = 0 ] && echo "build-pane: ai/verify passed"
+if [ -f "$report" ]; then
+    echo "build-pane: report at $report"
+else
+    echo "build-pane: no report written"
+fi
+exit "$status"
