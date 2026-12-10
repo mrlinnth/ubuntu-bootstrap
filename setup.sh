@@ -76,12 +76,16 @@ MODULE_CATALOG=(
     "dotfiles|user|Apply dotfiles via chezmoi (will prompt for GitHub PAT if DOTFILES_TOKEN isn't set)"
     "node|user|Install Node.js via n"
     "syncthing|user|Install syncthing (official apt repo), enable user service with linger, create ~/syncthing"
-    "cli-tools|user|Install CLI tools via apt (zoxide, fzf, ripgrep, fd)"
+    "cli-tools|user|Install CLI tools via apt (zoxide, fzf, ripgrep, fd, gh, bat, tree, zip)"
+    "uv|user|Install uv and uvx"
     "tui-tools|user|Install TUI tools from GitHub releases (helix, yazi, lazygit, lazydocker)"
     "aichat|user|Install aichat from GitHub releases"
     "claude-code|user|Install Claude Code CLI"
     "opencode|user|Install OpenCode CLI"
     "codex|user|Install Codex CLI"
+    "herdr-core|user|Install Herdr Core and the hc command"
+    "pi|user|Install Pi coding agent"
+    "agy|user|Install Google Antigravity CLI"
     "telebash|user|Install telebash CLI and save Telegram bot token + favorites"
 )
 
@@ -752,17 +756,20 @@ mod_syncthing() {
 
 mod_cli_tools() {
     local bin_dir="/home/${USERNAME}/.local/bin"
+    local batcat_path
 
     ensure_local_bin
 
     log "Installing CLI tools via apt"
-    # All four are in Ubuntu 24.04 universe. Versions trail upstream, but
-    # they come with unattended-upgrades coverage for free.
     sudo apt-get install -y -qq \
         zoxide \
         fzf \
         ripgrep \
-        fd-find
+        fd-find \
+        gh \
+        bat \
+        tree \
+        zip
 
     # Debian ships fd's binary as 'fdfind' to avoid a name collision with
     # the unrelated fdclone package. The symlink is the documented fix and
@@ -777,7 +784,40 @@ mod_cli_tools() {
         err "fd-find installed but fdfind not found on PATH — skipping symlink"
     fi
 
-    info "Installed: zoxide, fzf, ripgrep, fd"
+    # Ubuntu ships bat's executable as batcat.
+    if ! command -v bat &>/dev/null; then
+        if [[ -e "${bin_dir}/bat" || -L "${bin_dir}/bat" ]]; then
+            info "${bin_dir}/bat already exists. Use batcat to run the apt version."
+        elif batcat_path="$(command -v batcat)"; then
+            ln -sT "${batcat_path}" "${bin_dir}/bat"
+            info "Linked ${batcat_path} -> ${bin_dir}/bat"
+        else
+            err "The bat package was installed but batcat is missing from PATH."
+        fi
+    fi
+
+    info "Installed apt packages: zoxide, fzf, ripgrep, fd-find, gh, bat, tree, zip"
+}
+
+mod_uv() {
+    ensure_local_bin
+
+    log "Installing uv and uvx"
+    if command -v uv &>/dev/null && command -v uvx &>/dev/null; then
+        info "uv and uvx already installed, skipping"
+        return
+    fi
+
+    if ! curl -fsSL https://astral.sh/uv/install.sh \
+        | env UV_INSTALL_DIR="${HOME}/.local/bin" UV_NO_MODIFY_PATH=1 sh; then
+        err "The uv installer failed."
+        return 1
+    fi
+    if ! command -v uv &>/dev/null || ! command -v uvx &>/dev/null; then
+        err "The uv installer finished, but uv and uvx are not both available on PATH."
+        return 1
+    fi
+    info "uv and uvx installed"
 }
 
 mod_tui_tools() {
@@ -881,6 +921,88 @@ mod_codex() {
     else
         info "Codex already installed, skipping"
     fi
+}
+
+mod_herdr_core() {
+    local bin_dir="${HOME}/.local/bin"
+    local core_path hc_path
+
+    ensure_local_bin
+
+    log "Installing Herdr Core"
+    if core_path="$(command -v herdr-core)"; then
+        info "Herdr Core already installed, skipping download"
+    else
+        if ! curl -fsSL https://releases.herdr.dev/core/install.sh | sh; then
+            if [[ -L "${bin_dir}/hc" && ! -e "${bin_dir}/hc" ]]; then
+                info "Warning: ${bin_dir}/hc already exists with a missing target."
+            fi
+            err "The Herdr Core installer failed."
+            return 1
+        fi
+        if ! core_path="$(command -v herdr-core)"; then
+            err "The Herdr Core installer finished, but herdr-core is missing from PATH."
+            return 1
+        fi
+        info "Herdr Core installed at ${core_path}"
+    fi
+
+    if hc_path="$(command -v hc)"; then
+        if [[ "${hc_path}" -ef "${core_path}" ]]; then
+            info "hc points to Herdr Core"
+        else
+            info "Warning: existing hc at ${hc_path} points to a different file. Run herdr-core to use Herdr Core."
+        fi
+    elif [[ -e "${bin_dir}/hc" || -L "${bin_dir}/hc" ]]; then
+        info "Warning: ${bin_dir}/hc already exists. Run herdr-core to use Herdr Core."
+    else
+        ln -sT "${core_path}" "${bin_dir}/hc" || return 1
+        if ! command -v hc &>/dev/null; then
+            err "The hc link was created, but hc is missing from PATH."
+            return 1
+        fi
+        info "Linked ${core_path} -> ${bin_dir}/hc"
+    fi
+}
+
+mod_pi() {
+    ensure_local_bin
+
+    log "Installing Pi"
+    if command -v pi &>/dev/null; then
+        info "Pi already installed, skipping"
+        return
+    fi
+
+    if ! curl -fsSL https://pi.dev/install.sh | sh; then
+        err "The Pi installer failed."
+        return 1
+    fi
+    if ! command -v pi &>/dev/null; then
+        err "The Pi installer finished, but pi is missing from PATH."
+        return 1
+    fi
+    info "Pi installed"
+}
+
+mod_agy() {
+    ensure_local_bin
+
+    log "Installing Google Antigravity CLI"
+    if command -v agy &>/dev/null; then
+        info "Google Antigravity CLI already installed, skipping"
+        return
+    fi
+
+    if ! curl -fsSL https://antigravity.google/cli/install.sh | bash; then
+        err "The Google Antigravity CLI installer failed."
+        return 1
+    fi
+    if ! command -v agy &>/dev/null; then
+        err "The Google Antigravity CLI installer finished, but agy is missing from PATH."
+        return 1
+    fi
+    info "Google Antigravity CLI installed"
 }
 
 mod_telebash() {
