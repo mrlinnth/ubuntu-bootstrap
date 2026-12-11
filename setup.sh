@@ -87,7 +87,7 @@ MODULE_CATALOG=(
     "aichat|user|Install aichat from GitHub releases"
     "claude-code|user|Install Claude Code CLI"
     "opencode|user|Install OpenCode CLI"
-    "codex|user|Install Codex CLI"
+    "codex|user|Install Codex CLI and Ubuntu Bubblewrap sandbox profile"
     "herdr-core|user|Install Herdr Core and the hc command"
     "pi|user|Install Pi coding agent"
     "agy|user|Install Google Antigravity CLI"
@@ -1058,6 +1058,27 @@ mod_codex() {
         info "Codex installed"
     else
         info "Codex already installed, skipping"
+    fi
+
+    log "Configuring Bubblewrap sandbox for Codex"
+    if ! command -v bwrap &>/dev/null || ! dpkg -s apparmor-profiles &>/dev/null; then
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq bubblewrap apparmor-profiles
+        info "Installed bubblewrap and apparmor-profiles"
+    else
+        info "bubblewrap and apparmor-profiles already installed, skipping"
+    fi
+
+    local src_profile="/usr/share/apparmor/extra-profiles/bwrap-userns-restrict"
+    local dst_profile="/etc/apparmor.d/bwrap-userns-restrict"
+    if [[ -f "${dst_profile}" || -f "/etc/apparmor.d/bwrap" ]]; then
+        info "AppArmor bwrap profile already present, skipping"
+    elif [[ -f "${src_profile}" ]]; then
+        sudo install -m 0644 "${src_profile}" "${dst_profile}"
+        if command -v apparmor_parser &>/dev/null; then
+            sudo apparmor_parser -r "${dst_profile}"
+        fi
+        info "Installed and loaded ${dst_profile}"
     fi
 }
 
