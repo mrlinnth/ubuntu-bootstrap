@@ -1327,8 +1327,8 @@ mod_project_status() {
     local script="${home_dir}/.local/bin/sync-project-status"
     local cron_line
     local -a cron_lines=(
-        "30 * * * * ${script}"
-        "30 23,5,11 * * * ${script} --notify"
+        "0 * * * * ${script}"
+        "0 6,12,18 * * * ${script} --notify"
     )
 
     log "Adding sync-project-status cron jobs"
